@@ -11,3 +11,4 @@ deploy/.state.tmp
 deploy/.app-roles.json
 *.local.md
 deploy/.scope.json
+deploy/.downstream-api.json
