@@ -8,7 +8,7 @@
 #                                 resource and API Management instance (implies --wait), so the names can be used again
 #
 # It deletes: the resource group (container app, environment, registry, log workspace),
-# the Entra app registrations of the API and of the OAuth client (service principals, role assignments and
+# the Entra app registrations of the API, of the OAuth client and of the downstream API (service principals, role assignments and
 # consent grants go with them), the AI gateway (API Management instance, if it sits in the resource group)
 # and the local state files. The Foundry resource, its project, the connections and the test agent live
 # in the resource group and go away with it.
@@ -54,7 +54,7 @@ fi
 echo
 
 APP_IDS=""
-for NAME in "$API_APP_NAME" "${CLIENT_APP_NAME:-}"; do
+for NAME in "$API_APP_NAME" "${CLIENT_APP_NAME:-}" "${DOWNSTREAM_APP_NAME:-}"; do
   [ -z "$NAME" ] && continue
   FOUND=$(az ad app list --display-name "$NAME" --query "[].appId" -o tsv)
   if [ -n "$FOUND" ]; then
@@ -119,7 +119,7 @@ rm -f deploy/.state.env deploy/.state.tmp deploy/.app-roles.json deploy/.scope.j
 echo
 echo "Check:"
 echo "  resource group exists: $(az group exists --name "$RG") (true can be fine for a few minutes without --wait)"
-for NAME in "$API_APP_NAME" "${CLIENT_APP_NAME:-}"; do
+for NAME in "$API_APP_NAME" "${CLIENT_APP_NAME:-}" "${DOWNSTREAM_APP_NAME:-}"; do
   [ -z "$NAME" ] && continue
   echo "  app registrations left named $NAME: $(az ad app list --display-name "$NAME" --query 'length(@)' -o tsv)"
 done

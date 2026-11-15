@@ -55,7 +55,19 @@ expired, wrong audience, wrong tenant and wrongly signed tokens, plus the user a
 | `ALLOWED_HOSTS` | Host headers to allow when it runs behind a real host name | localhost only |
 | `REQUIRED_ROLE` | App role (or scope) a valid token must also carry, otherwise `403` | off |
 | `AUDIT_HEADER_VALUES` | Comma separated header names whose values appear in the audit line (experiments only, never credentials) | off |
+| `OBO_CLIENT_ID` | Client ID of the API app, for the on-behalf-of exchange (post 5) | off |
+| `OBO_CLIENT_SECRET` | Secret of the API app, keep it in a Container Apps secret | off |
+| `OBO_TARGETS` | `name=scope` pairs the tool `whoami_downstream` may ask for, comma separated | off |
 | `JWKS_URI` | Override the key endpoint, for tests | tenant default |
+
+## On-behalf-of exchange (optional)
+
+With `OBO_CLIENT_ID`, `OBO_CLIENT_SECRET` and `OBO_TARGETS` set, the server has a second tool,
+`whoami_downstream(target)`. It trades the incoming user token for one aimed at a downstream API
+(Entra on-behalf-of, the `jwt-bearer` grant, not RFC 8693) and describes the new token: audience, scopes,
+whether it is still the same user and whether an actor claim is present. The new token itself is never returned
+or logged. Only the target names from `OBO_TARGETS` are accepted, never a scope chosen by the caller.
+The demo reads the new token without validating it. A real service must not depend on that.
 
 ## Read this before you reuse it
 

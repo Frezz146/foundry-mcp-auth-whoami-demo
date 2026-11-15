@@ -23,6 +23,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
+import httpx
 import jwt
 from jwt import PyJWKClient
 from mcp.server.auth.middleware.auth_context import get_access_token
@@ -36,6 +37,16 @@ from starlette.responses import PlainTextResponse
 from starlette.routing import Route
 
 
+def _parse_targets(raw: str) -> dict[str, str]:
+    """Read "name=scope,name=scope". Only these names can be asked for, never a scope chosen by the caller."""
+    targets = {}
+    for part in raw.split(","):
+        name, _, scope = part.partition("=")
+        if name.strip() and scope.strip():
+            targets[name.strip()] = scope.strip()
+    return targets
+
+
 @dataclass(frozen=True)
 class Settings:
     tenant_id: str
@@ -47,6 +58,10 @@ class Settings:
     required_role: str | None = None
     # Header names whose VALUES appear in the audit line. Off by default, for experiments only.
     audit_header_values: list[str] = field(default_factory=list)
+    # On-behalf-of exchange (experiments only). The tool exists only when all three are set.
+    obo_client_id: str | None = None
+    obo_client_secret: str | None = field(default=None, repr=False)
+    obo_targets: dict[str, str] = field(default_factory=dict)
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -65,6 +80,9 @@ class Settings:
             audit_header_values=[
                 h.strip().lower() for h in os.environ.get("AUDIT_HEADER_VALUES", "").split(",") if h.strip()
             ],
+            obo_client_id=os.environ.get("OBO_CLIENT_ID", "").strip() or None,
+            obo_client_secret=os.environ.get("OBO_CLIENT_SECRET", "").strip() or None,
+            obo_targets=_parse_targets(os.environ.get("OBO_TARGETS", "")),
         )
 
 
@@ -211,7 +229,84 @@ def audit_line(
     return line
 
 
-def create_app(settings: Settings | None = None, verifier: EntraTokenVerifier | None = None) -> Starlette:
+async def exchange_on_behalf_of(
+    settings: Settings, assertion: str, scope: str, client: httpx.AsyncClient
+) -> dict[str, Any]:
+    """Trade the access token this server received for one aimed at a downstream API.
+
+    Entra does this with the jwt-bearer grant and requested_token_use=on_behalf_of. That is not the
+    RFC 8693 token exchange grant. The answer never contains the client secret, and on errors it keeps
+    only the error code, never the free text of Entra.
+    """
+    form = {
+        "grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer",
+        "client_id": settings.obo_client_id or "",
+        "client_secret": settings.obo_client_secret or "",
+        "assertion": assertion,
+        "scope": scope,
+        "requested_token_use": "on_behalf_of",
+    }
+    url = f"https://login.microsoftonline.com/{settings.tenant_id}/oauth2/v2.0/token"
+    try:
+        response = await client.post(url, data=form)
+    except httpx.HTTPError:
+        return {"ok": False, "error": "token_endpoint_unreachable"}
+    try:
+        body = response.json()
+    except ValueError:
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+    if response.status_code == 200 and isinstance(body.get("access_token"), str):
+        return {"ok": True, "token": body["access_token"]}
+    return {
+        "ok": False,
+        "error": _UNSAFE.sub("_", str(body.get("error") or f"http_{response.status_code}"))[:64],
+        "errorCodes": [c for c in body.get("error_codes", []) if isinstance(c, int)],
+        "claimsChallenge": bool(body.get("claims")),
+    }
+
+
+def describe_exchanged_token(incoming: dict[str, Any], token: str, mask: bool = True) -> dict[str, Any]:
+    """Say what the new token names, without returning it. Only for the demo: tokens of APIs you do not
+    own are not meant to be read, so this does not validate and a real service must not depend on it."""
+    try:
+        claims = jwt.decode(token, options={"verify_signature": False})
+    except jwt.PyJWTError:
+        return {"readable": False}
+    ident = _mask_id if mask else (lambda v: v)
+    guids = _mask_guids if mask else (lambda v: v)
+    result: dict[str, Any] = {
+        "audience": guids(claims.get("aud")),
+        "delegatedScopes": str(claims.get("scp", "")).split() or None,
+        "objectId": ident(claims.get("oid")),
+        "clientApp": ident(claims.get("azp") or claims.get("appid")),
+        "sameUserAsIncoming": bool(claims.get("oid")) and claims.get("oid") == incoming.get("oid"),
+        "hasActorClaim": "act" in claims,
+    }
+    if "exp" in claims and "iat" in claims:
+        result["lifetimeSeconds"] = int(claims["exp"]) - int(claims["iat"])
+    return {k: v for k, v in result.items() if v is not None}
+
+
+def obo_audit_line(
+    target: str, outcome: str, claims: dict[str, Any], headers: Mapping[str, str] | None, codes: Sequence[int] = ()
+) -> str:
+    """One log line per exchange. Never the incoming token, the new token or the secret."""
+    lowered = {k.lower(): v for k, v in (headers or {}).items()}
+    correlation = _UNSAFE.sub("_", lowered.get("x-correlation-id", ""))[:64] or "-"
+    return (
+        f"whoami_downstream called target={_UNSAFE.sub('_', target)[:32]} outcome={outcome} "
+        f"codes={','.join(str(c) for c in codes) or '-'} callerObjectId={_mask_id(claims.get('oid')) or '-'} "
+        f"correlationId={correlation}"
+    )
+
+
+def create_app(
+    settings: Settings | None = None,
+    verifier: EntraTokenVerifier | None = None,
+    http_client: httpx.AsyncClient | None = None,
+) -> Starlette:
     settings = settings or Settings.from_env()
     verifier = verifier or EntraTokenVerifier(settings)
 
@@ -237,6 +332,38 @@ def create_app(settings: Settings | None = None, verifier: EntraTokenVerifier | 
         if access:
             audit_log.info(audit_line(access.claims or {}, ctx.headers, settings.audit_header_values))
         return describe_caller(access.claims or {}, mask=settings.mask_identifiers) if access else {}
+
+    if settings.obo_client_id and settings.obo_client_secret and settings.obo_targets:
+
+        @mcp.tool()
+        async def whoami_downstream(ctx: Context, target: str) -> dict[str, Any]:
+            """Exchange the caller's token for one aimed at a downstream API and describe the new token.
+
+            target must be one of the configured names. The new token itself is never returned."""
+            access = get_access_token()
+            if not access:
+                return {}
+            claims = access.claims or {}
+            scope = settings.obo_targets.get(target)
+            if scope is None:
+                audit_log.info(obo_audit_line(target, "unknown_target", claims, ctx.headers))
+                return {"outcome": "error", "error": "unknown_target", "allowedTargets": sorted(settings.obo_targets)}
+            if http_client is not None:
+                result = await exchange_on_behalf_of(settings, access.token, scope, http_client)
+            else:
+                async with httpx.AsyncClient(timeout=10) as client:
+                    result = await exchange_on_behalf_of(settings, access.token, scope, client)
+            shown_scope = _mask_guids(scope) if settings.mask_identifiers else scope
+            answer: dict[str, Any] = {"target": target, "scope": shown_scope}
+            if result["ok"]:
+                audit_log.info(obo_audit_line(target, "exchanged", claims, ctx.headers))
+                answer["outcome"] = "exchanged"
+                answer["token"] = describe_exchanged_token(claims, result["token"], mask=settings.mask_identifiers)
+            else:
+                audit_log.info(obo_audit_line(target, "error", claims, ctx.headers, result.get("errorCodes", [])))
+                answer.update({k: v for k, v in result.items() if k != "ok"})
+                answer["outcome"] = "error"
+            return answer
 
     security = (
         TransportSecuritySettings(

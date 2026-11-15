@@ -5,6 +5,7 @@ import logging
 import time
 from types import SimpleNamespace
 
+import httpx
 import jwt
 import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
@@ -350,3 +351,193 @@ def test_tool_call_logs_values_of_configured_headers(key, caplog):
     assert "agent-one" in caplog.text
     assert "hunter2" not in caplog.text
     assert bearer not in caplog.text
+
+
+# --- On-behalf-of token exchange (post 5) ---
+
+OBO_SECRET = "s3cret-value-for-tests"
+OBO_CLIENT = "77777777-6666-5555-4444-333333333333"
+GRAPH_SCOPE = "https://graph.microsoft.com/User.Read"
+OTHER_API = "api://22222222-3333-4444-5555-666666666666"
+
+
+def obo_client(key, handler, targets=None):
+    """Client for a server with the exchange switched on. handler stands in for the Entra token endpoint."""
+    settings = Settings(
+        tenant_id=TENANT,
+        audiences=[AUDIENCE],
+        obo_client_id=OBO_CLIENT,
+        obo_client_secret=OBO_SECRET,
+        obo_targets=targets or {"graph": GRAPH_SCOPE},
+    )
+    verifier = EntraTokenVerifier(settings, jwks_client=FakeJwks(key))
+    http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    return TestClient(create_app(settings, verifier, http_client=http), base_url="http://localhost:8000")
+
+
+def call_downstream(client, bearer, target):
+    call = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {"name": "whoami_downstream", "arguments": {"target": target}},
+    }
+    return client.post(
+        "/mcp", headers={**HEADERS, "Authorization": f"Bearer {bearer}"}, content=json.dumps(call)
+    )
+
+
+def downstream_token(key, **overrides):
+    claims = {
+        "iss": f"https://sts.windows.net/{TENANT}/",
+        "aud": "00000003-0000-0000-c000-000000000000",
+        "exp": int(time.time()) + 3600,
+        "iat": int(time.time()),
+        "oid": OBJECT_ID,
+        "appid": OBO_CLIENT,
+        "scp": "User.Read",
+    }
+    claims.update(overrides)
+    return jwt.encode(claims, key, algorithm="RS256")
+
+
+def test_exchange_tool_is_off_unless_configured(key):
+    with make_client(key) as client:
+        body = client.post(
+            "/mcp",
+            headers={**HEADERS, "Authorization": f"Bearer {token(key, **USER)}"},
+            content=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+        ).json()
+    assert [t["name"] for t in body["result"]["tools"]] == ["whoami"]
+
+
+def test_settings_read_exchange_values_from_env(monkeypatch):
+    monkeypatch.setenv("TENANT_ID", TENANT)
+    monkeypatch.setenv("AUDIENCES", AUDIENCE)
+    monkeypatch.setenv("OBO_CLIENT_ID", OBO_CLIENT)
+    monkeypatch.setenv("OBO_CLIENT_SECRET", OBO_SECRET)
+    monkeypatch.setenv("OBO_TARGETS", f"graph={GRAPH_SCOPE}, other={OTHER_API}/Orders.Read")
+    settings = Settings.from_env()
+    assert settings.obo_targets == {"graph": GRAPH_SCOPE, "other": f"{OTHER_API}/Orders.Read"}
+    assert OBO_SECRET not in repr(settings)
+
+
+def test_exchange_sends_the_jwt_bearer_grant_and_describes_the_result(key):
+    seen = {}
+
+    def handler(request):
+        seen["url"] = str(request.url)
+        seen["form"] = dict(httpx.QueryParams(request.content.decode()))
+        return httpx.Response(200, json={"access_token": downstream_token(key), "token_type": "Bearer"})
+
+    incoming = token(key, **USER)
+    with obo_client(key, handler) as client:
+        response = call_downstream(client, incoming, "graph")
+    body = payload(response)
+
+    assert seen["url"] == f"https://login.microsoftonline.com/{TENANT}/oauth2/v2.0/token"
+    assert seen["form"]["grant_type"] == "urn:ietf:params:oauth:grant-type:jwt-bearer"
+    assert seen["form"]["requested_token_use"] == "on_behalf_of"
+    assert seen["form"]["assertion"] == incoming
+    assert seen["form"]["scope"] == GRAPH_SCOPE
+    assert seen["form"]["client_id"] == OBO_CLIENT
+    assert seen["form"]["client_secret"] == OBO_SECRET
+
+    assert body["outcome"] == "exchanged"
+    assert body["token"]["audience"] == "00000003..."
+    assert body["token"]["delegatedScopes"] == ["User.Read"]
+    assert body["token"]["sameUserAsIncoming"] is True
+    assert body["token"]["clientApp"] == "77777777..."
+    assert body["token"]["hasActorClaim"] is False
+    assert OBO_SECRET not in response.text
+    assert "access_token" not in response.text
+
+
+def test_unknown_target_is_refused_without_calling_entra(key):
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        return httpx.Response(500)
+
+    with obo_client(key, handler) as client:
+        body = payload(call_downstream(client, token(key, **USER), "refunds"))
+    assert body["outcome"] == "error"
+    assert body["error"] == "unknown_target"
+    assert body["allowedTargets"] == ["graph"]
+    assert calls == []
+
+
+def test_missing_consent_is_reported_without_entra_text(key):
+    def handler(request):
+        return httpx.Response(
+            400,
+            json={
+                "error": "invalid_grant",
+                "error_description": "AADSTS65001: The user or administrator has not consented. Trace ID: abc",
+                "error_codes": [65001],
+                "claims": "",
+            },
+        )
+
+    with obo_client(key, handler) as client:
+        response = call_downstream(client, token(key, **USER), "graph")
+    body = payload(response)
+    assert body["outcome"] == "error"
+    assert body["error"] == "invalid_grant"
+    assert body["errorCodes"] == [65001]
+    assert body["claimsChallenge"] is False
+    assert "Trace ID" not in response.text
+
+
+def test_claims_challenge_is_flagged(key):
+    def handler(request):
+        return httpx.Response(
+            400,
+            json={"error": "interaction_required", "error_codes": [50076], "claims": '{"access_token":{}}'},
+        )
+
+    with obo_client(key, handler) as client:
+        body = payload(call_downstream(client, token(key, **USER), "graph"))
+    assert body["claimsChallenge"] is True
+
+
+def test_unreachable_token_endpoint_is_an_error_not_a_crash(key):
+    def handler(request):
+        raise httpx.ConnectError("no route", request=request)
+
+    with obo_client(key, handler) as client:
+        body = payload(call_downstream(client, token(key, **USER), "graph"))
+    assert body == {
+        "target": "graph",
+        "scope": GRAPH_SCOPE,
+        "outcome": "error",
+        "error": "token_endpoint_unreachable",
+    }
+
+
+def test_token_that_cannot_be_read_is_still_reported(key):
+    def handler(request):
+        return httpx.Response(200, json={"access_token": "opaque-or-encrypted"})
+
+    with obo_client(key, handler) as client:
+        body = payload(call_downstream(client, token(key, **USER), "graph"))
+    assert body["outcome"] == "exchanged"
+    assert body["token"] == {"readable": False}
+
+
+def test_exchange_is_audited_without_token_or_secret(key, caplog):
+    downstream = downstream_token(key)
+
+    def handler(request):
+        return httpx.Response(200, json={"access_token": downstream})
+
+    incoming = token(key, **USER)
+    with caplog.at_level(logging.INFO, logger="whoami.audit"):
+        with obo_client(key, handler) as client:
+            call_downstream(client, incoming, "graph")
+    text = "\n".join(r.getMessage() for r in caplog.records)
+    assert "whoami_downstream called target=graph outcome=exchanged" in text
+    assert "callerObjectId=aaaaaaaa..." in text
+    for secret in (incoming, downstream, OBO_SECRET):
+        assert secret not in text

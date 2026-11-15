@@ -5,11 +5,11 @@ requires-python = ">=3.13"
 dependencies = [
     "mcp==2.3.0",
     "pyjwt[crypto]>=2.15.1",
+    "httpx>=0.28.1",
 ]
 
 [dependency-groups]
 dev = [
-    "httpx>=0.28.1",
     "pytest>=9.1.1",
 ]
 
